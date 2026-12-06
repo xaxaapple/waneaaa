@@ -1,0 +1,79 @@
+# Linux / Android arm64 build of the engine core and its tests.
+# Native on an arm64 host (GitHub ubuntu-24.04-arm, or Termux on the phone);
+# cross: make -f Makefile.linux CROSS=aarch64-linux-gnu- STATIC=1 RUN="qemu-aarch64"
+CROSS ?=
+CC ?= $(CROSS)gcc
+STATIC ?=
+RUN ?=
+B = build
+CFLAGS = -march=armv8.4-a+rcpc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -Itests \
+         -Wno-unused-parameter -Wno-sign-compare $(if $(STATIC),-static,)
+ANDROID ?=
+PAGE_LD = -Wl,-z,max-page-size=16384
+LDFLAGS ?= $(if $(ANDROID),$(PAGE_LD),)
+LDLIBS = $(if $(ANDROID),,-lpthread) -lm
+# test programs use PAC, LSE, RCpc2, ...: assemble them for a recent architecture level
+ASM = -march=armv8.7-a+rcpc+crypto+sve+sb+flagm -Wno-unused-command-line-argument
+
+CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
+       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o
+HOST = $(B)/jit_region.o $(B)/enter.o
+ENGINE = $(CORE) $(HOST)
+CORE_TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
+             $(B)/test_mmu $(B)/test_exc
+
+DEV = $(B)/acpi.o $(B)/fb_display.o $(B)/fb_png.o $(B)/fdt.o $(B)/fw_cfg.o $(B)/gicv3.o $(B)/hda.o \
+      $(B)/nvme.o $(B)/pcie.o $(B)/pflash.o $(B)/pl011.o $(B)/pl031.o $(B)/pl061.o $(B)/timer.o \
+      $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_input.o $(B)/virtio_net.o $(B)/virtio_snd.o \
+      $(B)/winvirt.o $(B)/xhci.o
+# NET=slirp links libslirp (pkg-config); the default is a stub so the VM builds anywhere.
+NET ?= stub
+ifeq ($(NET),slirp)
+NETOBJ = $(B)/net_slirp.o
+NETCF = $(shell pkg-config --cflags slirp)
+NETLIBS = $(shell pkg-config --libs slirp)
+else
+NETOBJ = $(B)/net_stub.o
+endif
+VM_HOST = $(B)/winvm.o $(B)/share.o $(B)/audio_null.o $(B)/hvsparse.o $(B)/disk.o $(NETOBJ)
+
+all: $(CORE_TESTS)
+vm: $(B)/winvm_cli $(B)/hvsparse
+
+$(B):
+	mkdir -p $(B)
+$(B)/mmu.o: core/mmu.c core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
+$(B)/%.o: core/%.c core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(B)/%.o: host/%.c host/*.h core/*.h | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(B)/net_slirp.o: host/net_slirp.c host/*.h core/*.h devices/*.h | $(B)
+	$(CC) $(CFLAGS) $(NETCF) -c $< -o $@
+$(B)/%.o: devices/%.c devices/*.h core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(B)/winvm_cli: host/main_linux.c $(ENGINE) $(DEV) $(VM_HOST) | $(B)
+	$(CC) $(CFLAGS) host/main_linux.c $(ENGINE) $(DEV) $(VM_HOST) $(NETLIBS) -o $@ $(LDFLAGS) $(LDLIBS)
+$(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
+	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -o $@ $(LDFLAGS) $(LDLIBS)
+$(B)/%.o: host/%.S | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/test_classify: tests/test_classify.c tests/classify_cases.s $(B)/classify.o | $(B)
+	$(CC) $(CFLAGS) $(ASM) -x assembler-with-cpp tests/classify_cases.s -x c tests/test_classify.c -x none $(B)/classify.o -o $@ $(LDFLAGS) $(LDLIBS)
+$(B)/test_jit_region: tests/test_jit_region.c $(B)/jit_region.o | $(B)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+$(B)/test_operands: tests/test_operands.c tests/operand_cases.s $(B)/operands.o | $(B)
+	$(CC) $(CFLAGS) $(ASM) -x assembler-with-cpp tests/operand_cases.s -x c tests/test_operands.c -x none $(B)/operands.o -o $@ $(LDFLAGS) $(LDLIBS)
+$(B)/test_mmu: tests/test_mmu.c $(ENGINE) | $(B)
+	$(CC) $(CFLAGS) tests/test_mmu.c $(ENGINE) -o $@ $(LDFLAGS) $(LDLIBS)
+$(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE) | $(B)
+	$(CC) $(CFLAGS) $(ASM) -c tests/$*_programs.S -o $(B)/$*_programs.o
+	$(CC) $(CFLAGS) $(ASM) -c tests/harness.S -o $(B)/harness.o
+	$(CC) $(CFLAGS) tests/test_$*.c $(B)/$*_programs.o $(B)/harness.o $(ENGINE) -o $@ $(LDFLAGS) $(LDLIBS)
+
+test-core: $(CORE_TESTS)
+	@ulimit -s 65520; for t in $(CORE_TESTS); do echo "== $$t"; $(RUN) $$t || exit 1; done
+clean:
+	rm -rf $(B)
+.PHONY: all vm test-core clean

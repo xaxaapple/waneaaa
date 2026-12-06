@@ -1,0 +1,73 @@
+name: core-arm64
+# Stage 1: the ARM64->ARM64 JIT core on Linux/Android.
+#  * native:   build + run the unit tests on a real arm64 CPU (GitHub's arm64 runner)
+#  * qemu:     same tests under qemu-user on x86 (second opinion, different CPU model)
+#  * android:  build the same code with the NDK as static binaries you can run on the phone
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang make
+      - name: Host info
+        run: |
+          uname -m
+          lscpu | head -20
+          grep -m1 "CPU part" /proc/cpuinfo || true
+
+      - name: Build
+        run: make -f Makefile.linux CC=clang -j4
+      - name: Test
+        run: make -f Makefile.linux CC=clang test-core
+      - name: Boot real UEFI on this arm64 CPU (headless, screenshot)
+        run: |
+          sudo apt-get install -y qemu-efi-aarch64
+          make -f Makefile.linux CC=clang vm
+          cp /usr/share/AAVMF/AAVMF_VARS.fd /tmp/vars.fd
+          ulimit -s 65520
+          build/winvm_cli --bios /usr/share/AAVMF/AAVMF_CODE.no-secboot.fd --vars /tmp/vars.fd \
+            --ram 2048 --cpus 1 --jit-mb 256 --seconds 20 --screenshot uefi.png --screenshot-after 15 2>&1 | tee boot.log
+          grep -q "UEFI firmware" boot.log
+          grep -q "ramfb configured" boot.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uefi-boot
+          path: |
+            uefi.png
+            boot.log
+
+  qemu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang lld make gcc-aarch64-linux-gnu qemu-user
+      - name: Build (cross, static)
+        run: make -f Makefile.linux STATIC=1 -j4 CC="clang --target=aarch64-linux-gnu --sysroot=/usr/aarch64-linux-gnu --gcc-toolchain=/usr"
+      - name: "Test under qemu-user (Neoverse-V1 model: PAC, LSE, 64-byte DC ZVA)"
+        run: make -f Makefile.linux test-core RUN="qemu-aarch64 -cpu neoverse-v1"
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with the NDK (static, API 29)
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK=$NDK"
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          make -f Makefile.linux ANDROID=1 STATIC=1 -j4 CC="$CLANG"
+      - name: Package for the phone
+        run: |
+          mkdir -p out && cp build/test_* out/ && cp scripts/run_core_tests_on_phone.sh out/
+          cd out && zip -r ../android-core-tests.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-core-tests
+          path: android-core-tests.zip

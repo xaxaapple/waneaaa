@@ -1,0 +1,36 @@
+name: windows-image
+# Builds a bootable Windows 11 ARM64 disk image from Microsoft's official ESD, natively on a Windows ARM runner.
+# The result is published as a DRAFT release (visible only to people with access to the repository).
+on:
+  workflow_dispatch:
+    inputs:
+      lang:
+        description: "ESD language"
+        default: "en-us"
+      build:
+        description: "Preferred build prefix (26100 = 24H2/25H2)"
+        default: "26100"
+      disk_gb:
+        description: "Disk size in GB"
+        default: "32"
+
+jobs:
+  image:
+    runs-on: windows-11-arm
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        shell: pwsh
+        run: |
+          ./scripts/winimg/Build-WindowsImage.ps1 -Lang "${{ inputs.lang }}" -Build "${{ inputs.build }}" -DiskGB ${{ inputs.disk_gb }} -OutDir out
+      - name: Publish as draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "windows-image-" + (Get-Date -Format "yyyyMMdd-HHmm")
+          $notes = "Windows 11 ARM64 image built from Microsoft's ESD. Download all windows11.img.gz.NNN parts, then: copy /b windows11.img.gz.* windows11.img.gz (or cat), gunzip. Raw GPT disk, boots with UEFI via EFI/Boot/bootaa64.efi. Contains Windows: do not redistribute."
+          gh release create $tag --draft --title "Windows image $tag" --notes $notes (Get-ChildItem out | ForEach-Object FullName)
