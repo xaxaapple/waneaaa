@@ -252,7 +252,8 @@ $z = [System.IO.Compression.GZipStream]::new($dst, [System.IO.Compression.Compre
 $buf = New-Object byte[] (4MB)
 $left = [int64]$size
 while ($left -gt 0) {
-    $want = [int][Math]::Min($buf.Length, $left)
+    [int64]$cap = $buf.Length
+    if ($left -lt $cap) { $want = [int]$left } else { $want = [int]$cap }
     $n = $src.Read($buf, 0, $want)
     if ($n -le 0) { throw "short read at $($size - $left)" }
     $z.Write($buf, 0, $n)
@@ -273,7 +274,10 @@ while ($in.Position -lt $in.Length) {
     $o = [System.IO.File]::Create($name)
     $w = [int64]0
     while ($w -lt $chunk -and $in.Position -lt $in.Length) {
-        $n = $in.Read($b, 0, [int][Math]::Min($b.Length, $chunk - $w))
+        [int64]$room = $chunk - $w
+        [int64]$blen = $b.Length
+        if ($room -lt $blen) { $take = [int]$room } else { $take = [int]$blen }
+        $n = $in.Read($b, 0, $take)
         $o.Write($b, 0, $n); $w += $n
     }
     $o.Dispose(); $part++
